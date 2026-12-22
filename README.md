@@ -14,6 +14,7 @@ The collection currently consists of:
   * slack-uploader -> An http server allows for uploads of pictures and once uploaded can be autoposted to a slack channel.
   * slack-emoji-grabber -> A quick utility to grab all the emojis from a slack team.
   * elgato -> Toggle an Elgato Key Light on your local network.
+  * hue -> Turn Philips Hue lights and rooms on and off from the command line.
 
 Previously included:
 
