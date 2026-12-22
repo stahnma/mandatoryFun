@@ -10,6 +10,7 @@ data
 image.png
 public
 *.tar.gz
+graphify-out
 
 # Node projects
 package-lock.json
