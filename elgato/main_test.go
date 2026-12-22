@@ -2,11 +2,13 @@ package main
 
 import (
 	"encoding/json"
-	"io/ioutil"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/miekg/dns"
 )
 
 // newTestServer creates an httptest.Server that simulates an Elgato light API.
@@ -30,7 +32,7 @@ func newTestServer(t *testing.T, initialState int) *httptest.Server {
 			json.NewEncoder(w).Encode(resp)
 
 		case http.MethodPut:
-			body, err := ioutil.ReadAll(r.Body)
+			body, err := io.ReadAll(r.Body)
 			if err != nil {
 				http.Error(w, "bad request", http.StatusBadRequest)
 				return
@@ -97,7 +99,7 @@ func TestGetCurrentState_On(t *testing.T) {
 		t.Fatalf("expected 200, got %d", resp.StatusCode)
 	}
 
-	body, err := ioutil.ReadAll(resp.Body)
+	body, err := io.ReadAll(resp.Body)
 	if err != nil {
 		t.Fatalf("failed to read body: %v", err)
 	}
@@ -126,7 +128,7 @@ func TestGetCurrentState_Off(t *testing.T) {
 	defer resp.Body.Close()
 
 	var state LightState
-	body, _ := ioutil.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 	json.Unmarshal(body, &state)
 
 	if len(state.Lights) == 0 {
@@ -148,7 +150,7 @@ func TestToggle_OnToOff(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GET failed: %v", err)
 	}
-	body, _ := ioutil.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
 	var state LightState
@@ -183,7 +185,7 @@ func TestToggle_OnToOff(t *testing.T) {
 
 	// Verify new state
 	resp2, _ := http.Get(ts.URL + elgatoAPIPath)
-	body2, _ := ioutil.ReadAll(resp2.Body)
+	body2, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
 
 	var updated LightState
@@ -199,7 +201,7 @@ func TestToggle_OffToOn(t *testing.T) {
 
 	// Verify initial state is off
 	resp, _ := http.Get(ts.URL + elgatoAPIPath)
-	body, _ := ioutil.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 	resp.Body.Close()
 
 	var state LightState
@@ -229,7 +231,7 @@ func TestToggle_OffToOn(t *testing.T) {
 
 	// Verify toggled to on
 	resp2, _ := http.Get(ts.URL + elgatoAPIPath)
-	body2, _ := ioutil.ReadAll(resp2.Body)
+	body2, _ := io.ReadAll(resp2.Body)
 	resp2.Body.Close()
 
 	var updated LightState
@@ -271,7 +273,7 @@ func TestGetCurrentState_InvalidJSON(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := ioutil.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 	var state LightState
 	err = json.Unmarshal(body, &state)
 	if err == nil {
@@ -292,7 +294,7 @@ func TestGetCurrentState_EmptyLights(t *testing.T) {
 	}
 	defer resp.Body.Close()
 
-	body, _ := ioutil.ReadAll(resp.Body)
+	body, _ := io.ReadAll(resp.Body)
 	var state LightState
 	json.Unmarshal(body, &state)
 
@@ -444,7 +446,7 @@ func TestDoubleToggle_ReturnsToOriginal(t *testing.T) {
 
 	getState := func() int {
 		resp, _ := http.Get(ts.URL + elgatoAPIPath)
-		body, _ := ioutil.ReadAll(resp.Body)
+		body, _ := io.ReadAll(resp.Body)
 		resp.Body.Close()
 		var ls LightState
 		json.Unmarshal(body, &ls)
@@ -468,5 +470,124 @@ func TestDoubleToggle_ReturnsToOriginal(t *testing.T) {
 	afterSecond := getState()
 	if afterSecond != 1 {
 		t.Errorf("expected 1 after second toggle, got %d", afterSecond)
+	}
+}
+
+// --- Tests against the real functions ---
+
+func TestGetCurrentStateAndToggle(t *testing.T) {
+	ts := newTestServer(t, 0)
+	defer ts.Close()
+	addr := extractHostPort(ts.URL)
+
+	if on, err := getCurrentState(addr); err != nil || on != 0 {
+		t.Fatalf("getCurrentState = %d, %v; want 0, nil", on, err)
+	}
+	if err := toggleLight(addr); err != nil {
+		t.Fatalf("toggleLight: %v", err)
+	}
+	if on, err := getCurrentState(addr); err != nil || on != 1 {
+		t.Fatalf("after toggle getCurrentState = %d, %v; want 1, nil", on, err)
+	}
+}
+
+func TestNormalizeAddr(t *testing.T) {
+	tests := map[string]string{
+		"192.168.1.5":      "192.168.1.5:9123",
+		"192.168.1.5:8080": "192.168.1.5:8080",
+		"light.local":      "light.local:9123",
+		"fe80::1":          "[fe80::1]:9123",
+		"[fe80::1]:9000":   "[fe80::1]:9000",
+	}
+	for in, want := range tests {
+		if got := normalizeAddr(in); got != want {
+			t.Errorf("normalizeAddr(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+func TestParseArgs(t *testing.T) {
+	tests := []struct {
+		name    string
+		args    []string
+		env     string
+		want    options
+		wantErr bool
+	}{
+		{"none", nil, "", options{}, false},
+		{"help", []string{"--help"}, "", options{help: true}, false},
+		{"h", []string{"-h"}, "", options{help: true}, false},
+		{"version", []string{"--version"}, "", options{version: true}, false},
+		{"ip flag", []string{"--ip", "10.0.0.2"}, "", options{ip: "10.0.0.2", ipSource: "--ip"}, false},
+		{"ip env", nil, "10.0.0.3", options{ip: "10.0.0.3", ipSource: "ELGATO_IP"}, false},
+		{"flag beats env", []string{"--ip=10.0.0.2"}, "10.0.0.3", options{ip: "10.0.0.2", ipSource: "--ip"}, false},
+		{"unknown flag", []string{"--bogus"}, "", options{}, true},
+		{"positional", []string{"on"}, "", options{}, true},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got, err := parseArgs("elgato", tt.args, tt.env)
+			if (err != nil) != tt.wantErr {
+				t.Fatalf("err = %v, wantErr %v", err, tt.wantErr)
+			}
+			if !tt.wantErr && got != tt.want {
+				t.Errorf("got %+v, want %+v", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestDiscovery(t *testing.T) {
+	const inst = "Elgato\\032Ring\\032Light\\032F901._elg._tcp.local."
+	rr := func(s string) dns.RR {
+		r, err := dns.NewRR(s)
+		if err != nil {
+			t.Fatalf("NewRR(%q): %v", s, err)
+		}
+		return r
+	}
+
+	// Records split across two responses, as some responders do.
+	d := newDiscovery()
+	m1 := new(dns.Msg)
+	m1.Answer = []dns.RR{rr("_elg._tcp.local. 10 IN PTR " + inst)}
+	m1.Extra = []dns.RR{rr(inst + " 10 IN SRV 0 0 9123 elgato-ring-light-f901.local.")}
+	d.add(m1)
+	if _, _, ok := d.address(); ok {
+		t.Fatal("address resolved before A record was seen")
+	}
+
+	m2 := new(dns.Msg)
+	m2.Answer = []dns.RR{rr("Elgato-Ring-Light-F901.local. 10 IN A 192.168.1.163")}
+	d.add(m2)
+	name, got, ok := d.address()
+	if !ok || got != "192.168.1.163:9123" || name != "Elgato Ring Light F901" {
+		t.Fatalf("address() = %q, %q, %v; want Elgato Ring Light F901, 192.168.1.163:9123, true", name, got, ok)
+	}
+}
+
+func TestDiscovery_IgnoresOtherServices(t *testing.T) {
+	d := newDiscovery()
+	m := new(dns.Msg)
+	ptr, _ := dns.NewRR("_http._tcp.local. 10 IN PTR printer._http._tcp.local.")
+	srv, _ := dns.NewRR("printer._http._tcp.local. 10 IN SRV 0 0 80 printer.local.")
+	a, _ := dns.NewRR("printer.local. 10 IN A 192.168.1.9")
+	m.Answer = []dns.RR{ptr, srv, a}
+	d.add(m)
+	if _, got, ok := d.address(); ok {
+		t.Fatalf("unexpected address %q from non-Elgato service", got)
+	}
+}
+
+func TestInstanceName(t *testing.T) {
+	tests := map[string]string{
+		"Elgato\\032Ring\\032Light\\032F901._elg._tcp.local.": "Elgato Ring Light F901",
+		"Key\\.Light._elg._tcp.local.":                        "Key.Light",
+		"Plain._elg._tcp.local.":                              "Plain",
+	}
+	for in, want := range tests {
+		if got := instanceName(in); got != want {
+			t.Errorf("instanceName(%q) = %q, want %q", in, got, want)
+		}
 	}
 }
